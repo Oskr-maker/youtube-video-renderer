@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import os
 import json
+import math
 import shutil
 
 
@@ -629,10 +630,55 @@ async def concat_video(
 # MUX VIDEO V4 + KOKORO AUDIO
 # =====================================================
 
+
+# The old mux command pads and then trims to video length. Inspect the inputs
+# first when strict mode is requested, before that evidence is lost.
+MUX_DURATION_TOLERANCE_SEC = 0.10
+
+
+def mux_stream_duration(path, stream_selector):
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", stream_selector,
+                "-show_entries", "stream=duration", "-of", "json", path,
+            ],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        streams = json.loads(probe.stdout).get("streams", [])
+        duration = safe_float(streams[0].get("duration")) if streams else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    # Container duration cannot stand in for an unknown stream duration.
+    return duration if duration is not None and math.isfinite(duration) and duration > 0 else None
+
+
+def mux_input_duration_report(video_path, audio_path):
+    video_sec = mux_stream_duration(video_path, "v:0")
+    audio_sec = mux_stream_duration(audio_path, "a:0")
+    diff = abs(video_sec - audio_sec) if video_sec is not None and audio_sec is not None else None
+    if diff is None:
+        reason = "unknown_source_stream_duration"
+    elif diff > MUX_DURATION_TOLERANCE_SEC + 1e-9:
+        reason = "source_av_duration_mismatch"
+    else:
+        reason = None
+    return {
+        "qcPassed": reason is None,
+        "reason": reason,
+        "videoInputDurationSec": video_sec,
+        "audioInputDurationSec": audio_sec,
+        "inputAvDiffSec": round(diff, 6) if diff is not None else None,
+        "inputAvToleranceSec": MUX_DURATION_TOLERANCE_SEC,
+    }
+
+
 @app.post("/mux-video-audio")
 async def mux_video_audio(
     video: UploadFile = File(...),
-    audio: UploadFile = File(...)
+    audio: UploadFile = File(...),
+    strict_duration: bool = Form(False),
 ):
     video_content = await video.read()
     audio_content = await audio.read()
@@ -689,6 +735,18 @@ async def mux_video_audio(
             audio_file.write(
                 audio_content
             )
+
+        if strict_duration:
+            report = mux_input_duration_report(video_path, audio_path)
+            if not report["qcPassed"]:
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "status": "qc_failed",
+                        "message": "Input timing cannot be verified before audio/video mux",
+                        **report,
+                    },
+                )
 
         command = [
             "ffmpeg",
